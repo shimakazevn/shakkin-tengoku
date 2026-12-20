@@ -1,0 +1,125 @@
+name: Build unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+env:
+  GODOT_VERSION: 4.6.3-stable
+  GODOT_TEMPLATE_DIR: 4.6.3.stable
+  IOS_PRESET: iOS
+  EXPORT_IPA: build/ios/ShakkinTengoku.ipa
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Godot editor + iOS export template
+        uses: actions/cache@v4
+        with:
+          path: ~/godot-cache
+          key: godot-${{ env.GODOT_VERSION }}-macos-ios-template
+
+      - name: Download Godot editor and export templates
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p ~/godot-cache
+          BASE="https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}"
+          if [ ! -d ~/godot-cache/Godot.app ]; then
+            curl -fL -o /tmp/godot_macos.zip "${BASE}/Godot_v${GODOT_VERSION}_macos.universal.zip"
+            unzip -q /tmp/godot_macos.zip -d ~/godot-cache
+            rm /tmp/godot_macos.zip
+          fi
+          if [ ! -f ~/godot-cache/ios.zip ]; then
+            # Only the iOS template is needed; extract just it from the 1.25 GB .tpz.
+            curl -fL -o /tmp/templates.tpz "${BASE}/Godot_v${GODOT_VERSION}_export_templates.tpz"
+            unzip -q -o /tmp/templates.tpz 'templates/ios.zip' 'templates/version.txt' -d /tmp/tpz
+            cp /tmp/tpz/templates/ios.zip /tmp/tpz/templates/version.txt ~/godot-cache/
+            rm -rf /tmp/templates.tpz /tmp/tpz
+          fi
+          ls -la ~/godot-cache
+
+      - name: Install export template
+        shell: bash
+        run: |
+          set -euxo pipefail
+          DEST="$HOME/Library/Application Support/Godot/export_templates/${GODOT_TEMPLATE_DIR}"
+          mkdir -p "$DEST"
+          cp ~/godot-cache/ios.zip ~/godot-cache/version.txt "$DEST/"
+          ls -la "$DEST"
+          ~/godot-cache/Godot.app/Contents/MacOS/Godot --version
+
+      - name: Import project
+        shell: bash
+        run: |
+          set -euxo pipefail
+          ~/godot-cache/Godot.app/Contents/MacOS/Godot --headless --editor --path . --quit
+
+      - name: Export Xcode project (project only, no signing)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p build/ios
+          ~/godot-cache/Godot.app/Contents/MacOS/Godot --headless --path . \
+            --export-release "${IOS_PRESET}" "${EXPORT_IPA}"
+          echo "--- export output ---"
+          find build/ios -maxdepth 2 | sort
+
+      - name: Build unsigned .app with xcodebuild
+        shell: bash
+        run: |
+          set -euxo pipefail
+          PROJ="$(find build/ios -maxdepth 1 -name '*.xcodeproj' | head -n 1)"
+          if [ -z "$PROJ" ]; then
+            echo "ERROR: no .xcodeproj found in build/ios" >&2
+            find build -maxdepth 3 | sort >&2
+            exit 1
+          fi
+          SCHEME="$(basename "$PROJ" .xcodeproj)"
+          echo "Project: $PROJ  Scheme: $SCHEME"
+          xcodebuild -list -project "$PROJ"
+          xcodebuild \
+            -project "$PROJ" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          set -euxo pipefail
+          APP="$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)"
+          if [ -z "$APP" ]; then
+            echo "ERROR: no .app produced" >&2
+            find build/DerivedData -name '*.app' >&2 || true
+            exit 1
+          fi
+          echo "App bundle: $APP"
+          find "$APP" -maxdepth 1 | sort
+          rm -rf Payload unsigned.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          # -y preserves symlinks inside frameworks; Payload/ must be at zip root.
+          zip -qry unsigned.ipa Payload
+          ls -lh unsigned.ipa
+          unzip -l unsigned.ipa | head -n 50
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-ipa
+          path: unsigned.ipa
+          retention-days: 14
+          if-no-files-found: error
