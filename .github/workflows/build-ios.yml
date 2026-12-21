@@ -69,7 +69,43 @@ jobs:
           ~/godot-cache/Godot.app/Contents/MacOS/Godot --headless --path . \
             --export-release "${IOS_PRESET}" "${EXPORT_IPA}"
           echo "--- export output ---"
-          find build/ios -maxdepth 2 | sort
+          find build/ios -maxdepth 3 | sort
+
+      - name: Strip Godot logo from Launch Screen storyboard & assets
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          import shutil
+
+          root = Path("build/ios")
+          # 1. Remove SplashImage.imageset from Images.xcassets so no Godot logo enters Assets.car
+          for d in list(root.rglob("SplashImage.imageset")):
+              print("Removing:", d)
+              shutil.rmtree(d)
+
+          # 2. Strip <subviews>/<constraints>/<resources> (Godot SplashImage UIImageView) from Launch Screen.storyboard
+          #    and force pure black background matching boot_splash/bg_color = (0,0,0,1).
+          sbs = list(root.rglob("*.storyboard"))
+          assert sbs, "No .storyboard found under build/ios!"
+          for sb in sbs:
+              xml = sb.read_text(encoding="utf-8")
+              print("=== BEFORE storyboard ===", sb)
+              print(xml)
+              xml = re.sub(r"\s*<subviews>.*?</subviews>", "", xml, flags=re.S)
+              xml = re.sub(r"\s*<constraints>.*?</constraints>", "", xml, flags=re.S)
+              xml = re.sub(r"\s*<resources>.*?</resources>", "", xml, flags=re.S)
+              xml = re.sub(
+                  r'<color key="backgroundColor"[^/]*/>',
+                  '<color key="backgroundColor" red="0.0" green="0.0" blue="0.0" alpha="1" colorSpace="custom" customColorSpace="sRGB"/>',
+                  xml,
+              )
+              sb.write_text(xml, encoding="utf-8")
+              print("=== AFTER storyboard ===", sb)
+              print(xml)
+          PY
 
       - name: Build unsigned .app with xcodebuild
         shell: bash
